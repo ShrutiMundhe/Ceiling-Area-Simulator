@@ -1,11 +1,7 @@
 import React, { useState, useMemo } from "react";
 
 // ---------------------------------------------------------------------------
-// First Schedule (see sections 5 and 23) — ceiling area per district/taluka,
-// in hectares (converted from Ha-Ares as printed), for land classes (a)-(e)
-// per section 2(5), plus price-multiplier (col. 7).
-// Class (d) is only prescribed for the specific paddy talukas named in the
-// Schedule (rows 1-6); elsewhere it is not a distinct class ("....").
+// First Schedule (see sections 5 and 23) — ceiling area per district/taluka.
 // ---------------------------------------------------------------------------
 const SCHEDULE = [
   { name: "Bombay Suburban", a: 7.2843, b: 10.9265, c: 14.5686, d: 14.5686, e: 21.8529, price: 150 },
@@ -44,473 +40,541 @@ const CLASS_LABEL = {
   d: "Class (d) — dry-crop, specified paddy talukas",
   e: "Class (e) — dry-crop land (general)",
 };
-
 const CLASS_SHORT = { a: "(a)", b: "(b)", c: "(c)", d: "(d)", e: "(e)" };
+const CLASSES = ["a", "b", "c", "d", "e"];
 
-function ha(n) {
-  return n === null || n === undefined || isNaN(n) ? "—" : n.toFixed(4).replace(/0+$/,"").replace(/\.$/,"");
-}
 function ha2(n) {
   return n === null || n === undefined || isNaN(n) ? "—" : n.toFixed(3);
 }
 
+function money(n) {
+  if (n === null || n === undefined || isNaN(n)) return "—";
+  return "₹ " + Math.round(n).toLocaleString("en-IN");
+}
+
+function num(v) {
+  const f = parseFloat(v);
+  return isNaN(f) ? 0 : f;
+}
+
 export default function CeilingSimulator() {
   const [distIdx, setDistIdx] = useState(0);
-  const [members, setMembers] = useState(5);
-  const [useS6, setUseS6] = useState(false);
-  const [holdings, setHoldings] = useState({ a: "", b: "", c: "", d: "", e: "" });
+  const [members, setMembers] = useState([
+    { id: 1, label: "Self / Head of family unit", a: "", b: "", c: "", d: "", e: "" }
+  ]);
+  const [nextUid, setNextUid] = useState(2);
 
-  const district = SCHEDULE[distIdx];
-  const hasD = district.d !== null;
+  const [useS6, setUseS6] = useState(false);
+  const [s6MembersCount, setS6MembersCount] = useState(5);
+
+  const [exemptedLandInput, setExemptedLandInput] = useState("");
+
+  const [showComp, setShowComp] = useState(false);
+  const [assessmentInput, setAssessmentInput] = useState("");
+  const [condition, setCondition] = useState("normal");
+
+  const currentDistrict = SCHEDULE[distIdx];
+  const hasD = currentDistrict.d !== null;
+
+  // Aggregate holdings
+  const agg = useMemo(() => {
+    const res = { a: 0, b: 0, c: 0, d: 0, e: 0 };
+    members.forEach((m) => {
+      CLASSES.forEach((k) => {
+        res[k] += num(m[k]);
+      });
+    });
+    return res;
+  }, [members]);
 
   const refClass = useMemo(() => {
-    // Section 5(3): where both (d) & (e) held, convert into (e).
-    // Where district has no (d), (e) is necessarily the reference.
-    const dVal = parseFloat(holdings.d) || 0;
-    const eVal = parseFloat(holdings.e) || 0;
-    if (hasD && dVal > 0 && eVal === 0) return "d";
-    return "e";
-  }, [holdings, hasD]);
+    return (hasD && agg.d > 0 && agg.e === 0) ? "d" : "e";
+  }, [hasD, agg]);
 
-  const refCeiling = district[refClass];
+  const refCeiling = currentDistrict[refClass];
 
-  // Section 6: family unit >5 members — +1/5 ceiling per member above 5,
-  // capped at twice the ceiling area.
-  const adjustedRefCeiling = useMemo(() => {
+  const s6Ceiling = useMemo(() => {
     if (!useS6) return refCeiling;
-    const extra = Math.max(0, members - 5);
+    const extra = Math.max(0, s6MembersCount - 5);
     const bump = refCeiling * 0.2 * extra;
-    const capped = Math.min(refCeiling + bump, refCeiling * 2);
-    return capped;
-  }, [useS6, members, refCeiling]);
+    return Math.min(refCeiling + bump, refCeiling * 2);
+  }, [useS6, s6MembersCount, refCeiling]);
 
-  const rows = useMemo(() => {
-    return ["a", "b", "c", "d", "e"].map((k) => {
-      const ceiling = district[k];
-      const actual = parseFloat(holdings[k]) || 0;
-      const applicable = ceiling !== null;
-      let factor = null;
-      let equivalent = null;
-      if (applicable) {
-        if (k === refClass) {
-          factor = 1;
-          equivalent = actual;
-        } else {
-          // Section 5(3): proportion which the ceiling area for the class being
-          // converted bears to the ceiling area for dry-crop land (reference class).
-          factor = refCeiling / ceiling;
-          equivalent = actual * factor;
-        }
+  const exempted = num(exemptedLandInput);
+
+  const { effectiveCeiling, exemptNoteType } = useMemo(() => {
+    if (exempted > 0) {
+      if (exempted < s6Ceiling) {
+        return { effectiveCeiling: s6Ceiling - exempted, exemptNoteType: "partial" };
+      } else {
+        return { effectiveCeiling: 0, exemptNoteType: "exceeded" };
       }
-      return { key: k, ceiling, actual, applicable, factor, equivalent };
-    });
-  }, [district, holdings, refClass, refCeiling, adjustedRefCeiling]);
-
-  const totalEquivalent = rows.reduce((s, r) => s + (r.equivalent || 0), 0);
-  const totalActualHeld = rows.reduce((s, r) => s + (parseFloat(holdings[r.key]) || 0), 0);
-  const excess = totalEquivalent - adjustedRefCeiling;
-  const isSurplus = excess > 0.0001;
-  const fillPct = Math.min(100, (totalEquivalent / adjustedRefCeiling) * 100 || 0);
-
-  function setHold(k, v) {
-    if (v === "" || /^\d*\.?\d*$/.test(v)) {
-      setHoldings((h) => ({ ...h, [k]: v }));
     }
-  }
+    return { effectiveCeiling: s6Ceiling, exemptNoteType: "none" };
+  }, [exempted, s6Ceiling]);
 
-  function resetAll() {
-    setHoldings({ a: "", b: "", c: "", d: "", e: "" });
-  }
+  // Conversion table calculation
+  const { conversionRows, totalActual, totalEquivalent } = useMemo(() => {
+    let totEq = 0;
+    let totAct = 0;
+    const rows = [];
+
+    CLASSES.forEach((k) => {
+      const ceiling = currentDistrict[k];
+      if (ceiling === null) return;
+      const actual = agg[k];
+      totAct += actual;
+
+      let factor, equivalent;
+      if (k === refClass) {
+        factor = 1;
+        equivalent = actual;
+      } else {
+        factor = refCeiling / ceiling;
+        equivalent = actual * factor;
+      }
+      totEq += equivalent;
+
+      rows.push({
+        classKey: k,
+        ceiling,
+        actual,
+        factor,
+        equivalent,
+        isRef: k === refClass
+      });
+    });
+
+    return { conversionRows: rows, totalActual: totAct, totalEquivalent: totEq };
+  }, [currentDistrict, agg, refClass, refCeiling]);
+
+  const excess = totalEquivalent - effectiveCeiling;
+  const isSurplus = excess > 0.0001;
+  const fillPct = Math.min(100, (totalEquivalent / (effectiveCeiling || 1)) * 100 || 0);
+
+  const entLabel = useMemo(() => {
+    if (useS6 && exempted > 0) return "Entitlement (s.6 enlarged, s.7 narrowed)";
+    if (useS6) return "Entitlement (s.6 enlarged)";
+    if (exempted > 0) return "Entitlement (s.7 narrowed)";
+    return "Entitlement";
+  }, [useS6, exempted]);
+
+  // Compensation calculation
+  const compCalc = useMemo(() => {
+    if (!showComp) return null;
+    const rate = num(assessmentInput);
+    if (!isSurplus || rate <= 0) return { valid: false, rate };
+
+    let pricePerHa = Math.min(rate * currentDistrict.price, 1000);
+    let note = "Clause (a): dry-crop price, capped at ₹1,000/hectare.";
+
+    if (condition === "uncultivated") {
+      pricePerHa *= 0.25;
+      note = "Proviso: land uncultivated for 3 continuous years — price reduced to 25%.";
+    } else if (condition === "bhumidhari") {
+      pricePerHa = Math.max(0, pricePerHa - 3 * rate);
+      note = "Further proviso (i): Bhumidhari / Occupant Class II — price reduced by 3× the assessed revenue.";
+    } else if (condition === "impartible") {
+      pricePerHa *= (2 / 3);
+      note = "Further proviso (ii): impartible & non-transferable land — two-thirds of the clause (a)/(b) price.";
+    } else if (condition === "govtLease") {
+      pricePerHa *= 0.1;
+      note = "Further proviso (iii): land held on lease from Government — 10% of the clause (a)/(b) price.";
+    }
+
+    const total = pricePerHa * excess;
+    return {
+      valid: true,
+      pricePerHa,
+      total,
+      note
+    };
+  }, [showComp, assessmentInput, currentDistrict.price, isSurplus, condition, excess]);
+
+  // Handlers for members
+  const updateMemberName = (id, newLabel) => {
+    setMembers((prev) => prev.map((m) => (m.id === id ? { ...m, label: newLabel } : m)));
+  };
+
+  const updateMemberHolding = (id, classKey, val) => {
+    if (val === "" || /^\d*\.?\d*$/.test(val)) {
+      setMembers((prev) => prev.map((m) => (m.id === id ? { ...m, [classKey]: val } : m)));
+    }
+  };
+
+  const addMember = () => {
+    setMembers((prev) => [
+      ...prev,
+      { id: nextUid, label: `Family member ${prev.length + 1}`, a: "", b: "", c: "", d: "", e: "" }
+    ]);
+    setNextUid((id) => id + 1);
+  };
+
+  const removeMember = (id) => {
+    if (members.length > 1) {
+      setMembers((prev) => prev.filter((m) => m.id !== id));
+    }
+  };
+
+  const resetAll = () => {
+    setMembers([
+      { id: nextUid, label: "Self / Head of family unit", a: "", b: "", c: "", d: "", e: "" }
+    ]);
+    setNextUid((id) => id + 1);
+    setExemptedLandInput("");
+    setAssessmentInput("");
+    setCondition("normal");
+  };
 
   return (
-    <div style={styles.page}>
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;0,700;0,900;1,600&family=Source+Serif+4:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
-        * { box-sizing: border-box; }
-        input[type=number]::-webkit-inner-spin-button { opacity: 1; }
-        .cs-select:focus, .cs-input:focus { outline: 2px solid #7A2A2A; outline-offset: 1px; }
-        .cs-row:hover { background: rgba(122,42,42,0.04); }
-        @media (max-width: 720px) {
-          .cs-grid { grid-template-columns: 1fr !important; }
-        }
-      `}</style>
-
-      <div style={styles.sheet}>
-        {/* Masthead */}
-        <div style={styles.masthead}>
-          <div style={styles.mastRule} />
-          <div style={styles.eyebrow}>MAHARASHTRA ACT No. XXVII OF 1961</div>
-          <h1 style={styles.title}>Ceiling Area Simulator</h1>
-          <div style={styles.subtitle}>
-            Section 5 — Ceiling Area, read with the First Schedule<br/>
-            <span style={{ opacity: 0.7 }}>The Maharashtra Agricultural Lands (Ceiling on Holdings) Act, 1961</span>
-          </div>
-          <div style={styles.mastRule} />
+    <div className="sheet">
+      {/* Masthead */}
+      <div className="masthead">
+        <div className="mast-rule"></div>
+        <div className="eyebrow">MAHARASHTRA ACT No. XXVII OF 1961</div>
+        <h1>Ceiling Area Simulator</h1>
+        <div className="subtitle">
+          Sections 4, 5, 6, 7 &amp; 23 — Family unit, ceiling area, exemption &amp; compensation<br />
+          <span>The Maharashtra Agricultural Lands (Ceiling on Holdings) Act, 1961</span>
         </div>
+        <div className="mast-rule"></div>
+      </div>
 
-        {/* District selector */}
-        <div style={styles.block}>
-          <label style={styles.label}>§ 1 &nbsp; District / Taluka (First Schedule)</label>
-          <select
-            className="cs-select"
-            value={distIdx}
-            onChange={(e) => setDistIdx(Number(e.target.value))}
-            style={styles.select}
-          >
-            {SCHEDULE.map((d, i) => (
-              <option key={d.name} value={i}>{d.name}</option>
-            ))}
-          </select>
-
-          <div style={styles.scheduleGrid} className="cs-grid">
-            {["a", "b", "c", "d", "e"].map((k) => (
-              <div key={k} style={styles.scheduleCard}>
-                <div style={styles.scheduleClass}>{CLASS_SHORT[k]}</div>
-                <div style={styles.scheduleVal}>
-                  {district[k] !== null ? `${ha(district[k])} ha` : "n/a"}
-                </div>
-                <div style={styles.scheduleLabel}>{CLASS_LABEL[k]}</div>
+      {/* District */}
+      <div className="block">
+        <label className="section-label">§ 1 &nbsp; District / Taluka (First Schedule)</label>
+        <select
+          id="district"
+          value={distIdx}
+          onChange={(e) => setDistIdx(parseInt(e.target.value, 10))}
+        >
+          {SCHEDULE.map((d, i) => (
+            <option key={i} value={i}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+        <div className="schedule-grid" id="scheduleGrid">
+          {CLASSES.map((k) => (
+            <div key={k} className="schedule-card">
+              <div className="schedule-class">{CLASS_SHORT[k]}</div>
+              <div className="schedule-val">
+                {currentDistrict[k] !== null ? ha2(currentDistrict[k]) + " ha" : "n/a"}
               </div>
-            ))}
-          </div>
-          <div style={styles.footnote}>
-            Price per hectare of dry-crop land (col. 7): {district.price} × the assessment per hectare.
-          </div>
+              <div className="schedule-label">{CLASS_LABEL[k]}</div>
+            </div>
+          ))}
         </div>
+        <div className="footnote" id="priceNote">
+          Price multiplier (col. 7): {currentDistrict.price}× the assessment per hectare of dry-crop land.
+        </div>
+      </div>
 
-        {/* Section 6 family unit */}
-        <div style={styles.block}>
-          <label style={styles.label}>§ 2 &nbsp; Section 6 — Family unit exceeding five members (optional)</label>
-          <div style={styles.checkRow}>
-            <input
-              type="checkbox"
-              id="s6"
-              checked={useS6}
-              onChange={(e) => setUseS6(e.target.checked)}
-              style={{ width: 16, height: 16 }}
-            />
-            <label htmlFor="s6" style={{ fontFamily: "'Source Serif 4', serif", fontSize: 14 }}>
-              Apply the enlarged ceiling for a family unit of more than five members
-            </label>
-          </div>
-          {useS6 && (
-            <div style={{ marginTop: 10 }}>
-              <input
-                type="range"
-                min={5}
-                max={15}
-                value={members}
-                onChange={(e) => setMembers(Number(e.target.value))}
-                style={{ width: "100%" }}
-              />
-              <div style={styles.footnote}>
-                Family unit members: <strong>{members}</strong> &nbsp;→&nbsp; +1/5th of the reference ceiling for each
-                member above five, capped at twice the ceiling area.
+      {/* Section 4 */}
+      <div className="block">
+        <label className="section-label">§ 2 &nbsp; Section 4 — Land held by each member of the family unit</label>
+        <div className="footnote">
+          All land held by each member — spouse, minor sons, minor unmarried daughters — is aggregated for the family unit's ceiling.
+        </div>
+        <div id="members">
+          {members.map((m) => (
+            <div key={m.id} className="member-card">
+              <div className="member-head">
+                <input
+                  type="text"
+                  className="member-name"
+                  value={m.label}
+                  onChange={(e) => updateMemberName(m.id, e.target.value)}
+                />
+                {members.length > 1 && (
+                  <button
+                    type="button"
+                    className="remove-btn"
+                    onClick={() => removeMember(m.id)}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+              <div className="hold-grid">
+                {CLASSES.map((k) => {
+                  const applicable = currentDistrict[k] !== null;
+                  return (
+                    <div key={k} style={{ opacity: applicable ? 1 : 0.35 }}>
+                      <div className="hold-label">{CLASS_SHORT[k]}</div>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        className="num-input"
+                        placeholder="0.000"
+                        disabled={!applicable}
+                        value={m[k]}
+                        onChange={(e) => updateMemberHolding(m.id, k, e.target.value)}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
+          ))}
+        </div>
+        <div className="btn-row">
+          <button type="button" className="add-btn" id="addMember" onClick={addMember}>
+            + Add family-unit member
+          </button>
+          <button type="button" className="reset-btn" id="resetAll" onClick={resetAll}>
+            Clear all
+          </button>
+        </div>
+      </div>
+
+      {/* Section 6 */}
+      <div className="block">
+        <label className="section-label">§ 3 &nbsp; Section 6 — Family unit exceeding five members</label>
+        <div className="check-row">
+          <input
+            type="checkbox"
+            id="useS6"
+            checked={useS6}
+            onChange={(e) => setUseS6(e.target.checked)}
+          />
+          <label htmlFor="useS6">Apply the enlarged ceiling for a family unit of more than five members</label>
+        </div>
+        {useS6 && (
+          <div id="s6Panel" style={{ marginTop: 10 }}>
+            <input
+              type="range"
+              min="5"
+              max="15"
+              value={s6MembersCount}
+              onChange={(e) => setS6MembersCount(parseInt(e.target.value, 10))}
+              style={{ width: "100%" }}
+            />
+            <div className="footnote">
+              Family unit members: <strong id="s6MembersVal">{s6MembersCount}</strong> &nbsp;→&nbsp; +1/5th of the reference ceiling for each member above five, capped at twice the ceiling area.
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Section 7 */}
+      <div className="block">
+        <label className="section-label">§ 4 &nbsp; Section 7 — Exempted land held in addition</label>
+        <div className="footnote">
+          Enter any exempted land (section 47) held by the same holder — it narrows how much other (non-exempt) land may still be held.
+        </div>
+        <input
+          type="text"
+          inputMode="decimal"
+          placeholder="Exempted land held (ha) — leave blank if none"
+          id="exemptedLand"
+          className="num-input"
+          value={exemptedLandInput}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v === "" || /^\d*\.?\d*$/.test(v)) setExemptedLandInput(v);
+          }}
+        />
+        <div className="footnote" id="exemptNote">
+          {exemptNoteType === "partial" && (
+            <span>Entitled to hold up to <strong>{ha2(effectiveCeiling)} ha</strong> of other (non-exempt) land — s.7(a).</span>
+          )}
+          {exemptNoteType === "exceeded" && (
+            <span>Exempted land already equals or exceeds the ceiling area — <strong>not entitled to hold any non-exempt land</strong> at all — s.7(b).</span>
           )}
         </div>
+      </div>
 
-        {/* Holdings input */}
-        <div style={styles.block}>
-          <label style={styles.label}>§ 3 &nbsp; Land actually held, by class (hectares)</label>
-          <div style={styles.holdGrid} className="cs-grid">
-            {["a", "b", "c", "d", "e"].map((k) => {
-              const applicable = district[k] !== null;
-              return (
-                <div key={k} style={{ opacity: applicable ? 1 : 0.35 }}>
-                  <div style={styles.holdLabel}>{CLASS_SHORT[k]} <span style={{ fontWeight: 400 }}>{applicable ? "" : "(not prescribed here)"}</span></div>
-                  <input
-                    className="cs-input"
-                    type="text"
-                    inputMode="decimal"
-                    disabled={!applicable}
-                    placeholder="0.000"
-                    value={holdings[k]}
-                    onChange={(e) => setHold(k, e.target.value)}
-                    style={styles.numInput}
-                  />
-                </div>
-              );
-            })}
-          </div>
-          <button style={styles.resetBtn} onClick={resetAll}>Clear holdings</button>
+      {/* Conversion table */}
+      <div className="block">
+        <label className="section-label">§ 5 &nbsp; Section 5(3) — Conversion to dry-crop equivalent</label>
+        <div className="footnote" id="refNote">
+          Reference class: <strong>{CLASS_SHORT[refClass]}</strong>
+          {refClass === "e" && hasD && " — both (d) and (e) held, or (d) not applicable here, so conversion is into (e) per the proviso."}
         </div>
-
-        {/* Conversion table */}
-        <div style={styles.block}>
-          <label style={styles.label}>
-            § 4 &nbsp; Conversion to dry-crop equivalent — sub-section (3)
-          </label>
-          <div style={styles.footnote}>
-            Reference class for this holding: <strong>{CLASS_SHORT[refClass]}</strong>
-            {refClass === "e" && hasD ? " (both (d) and (e) held, or (d) not applicable — converted into (e) per the proviso)" : ""}
-          </div>
-          <table style={styles.table}>
-            <thead>
-              <tr>
-                <th style={styles.th}>Class</th>
-                <th style={styles.th}>Ceiling (ha)</th>
-                <th style={styles.th}>Held (ha)</th>
-                <th style={styles.th}>Factor</th>
-                <th style={styles.th}>Equivalent (ha)</th>
+        <table>
+          <thead>
+            <tr>
+              <th>Class</th>
+              <th>Ceiling (ha)</th>
+              <th>Family held (ha)</th>
+              <th>Factor</th>
+              <th>Equivalent (ha)</th>
+            </tr>
+          </thead>
+          <tbody id="convBody">
+            {conversionRows.map((r) => (
+              <tr key={r.classKey}>
+                <td>{CLASS_SHORT[r.classKey]}</td>
+                <td className="mono">{ha2(r.ceiling)}</td>
+                <td className="mono">{ha2(r.actual)}</td>
+                <td className="mono">{r.isRef ? "1.000" : "× " + r.factor.toFixed(3)}</td>
+                <td className="mono" style={{ fontWeight: 600 }}>{ha2(r.equivalent)}</td>
               </tr>
-            </thead>
-            <tbody>
-              {rows.filter(r => r.applicable).map((r) => (
-                <tr key={r.key} className="cs-row">
-                  <td style={styles.td}>{CLASS_SHORT[r.key]}</td>
-                  <td style={{ ...styles.td, fontFamily: "'IBM Plex Mono', monospace" }}>{ha2(r.ceiling)}</td>
-                  <td style={{ ...styles.td, fontFamily: "'IBM Plex Mono', monospace" }}>{ha2(parseFloat(holdings[r.key]) || 0)}</td>
-                  <td style={{ ...styles.td, fontFamily: "'IBM Plex Mono', monospace" }}>
-                    {r.key === refClass ? "1.000" : `× ${(refCeiling / r.ceiling).toFixed(3)}`}
-                  </td>
-                  <td style={{ ...styles.td, fontFamily: "'IBM Plex Mono', monospace", fontWeight: 600 }}>{ha2(r.equivalent)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Result */}
+      <div className="result-block">
+        <label className="section-label">§ 6 &nbsp; Result</label>
+        <div className="gauge-track">
+          <div
+            className="gauge-fill"
+            id="gaugeFill"
+            style={{
+              width: fillPct + "%",
+              background: isSurplus ? "#B23B3B" : "#2F5233"
+            }}
+          ></div>
+          <div className="gauge-marker"></div>
+        </div>
+        <div className="gauge-labels">
+          <span>0 ha</span>
+          <span id="gaugeMax">Entitlement: {ha2(effectiveCeiling)} ha</span>
         </div>
 
-        {/* Result */}
-        <div style={styles.resultBlock}>
-          <label style={styles.label}>§ 5 &nbsp; Result — Declaration under section 5(3)</label>
+        <div className="result-grid">
+          <div className="result-card">
+            <div className="result-card-label">Family unit — total land held</div>
+            <div className="result-card-val" id="totalHeld">{ha2(totalActual)} ha</div>
+          </div>
+          <div className="result-card">
+            <div className="result-card-label">Dry-crop equivalent holding</div>
+            <div className="result-card-val" id="totalEquiv">{ha2(totalEquivalent)} ha</div>
+          </div>
+          <div className="result-card">
+            <div className="result-card-label" id="entLabel">{entLabel}</div>
+            <div className="result-card-val" id="entVal">{ha2(effectiveCeiling)} ha</div>
+          </div>
+        </div>
 
-          <div style={styles.gaugeWrap}>
-            <div style={styles.gaugeTrack}>
-              <div
-                style={{
-                  ...styles.gaugeFill,
-                  width: `${fillPct}%`,
-                  background: isSurplus ? "#B23B3B" : "#2F5233",
-                }}
-              />
-              <div style={styles.gaugeMarker} />
-            </div>
-            <div style={styles.gaugeLabels}>
-              <span>0 ha</span>
-              <span>Ceiling: {ha2(adjustedRefCeiling)} ha</span>
+        <div
+          className="seal"
+          id="seal"
+          style={{
+            borderColor: isSurplus ? "#B23B3B" : "#2F5233",
+            color: isSurplus ? "#B23B3B" : "#2F5233"
+          }}
+        >
+          <div className="seal-inner" id="sealText">
+            {isSurplus ? "SURPLUS" : "WITHIN"}
+            <div className="seal-sub" id="sealSub">
+              {isSurplus ? "LAND DECLARED" : "CEILING LIMIT"}
             </div>
           </div>
+        </div>
+        <div className="verdict-text" id="verdictText">
+          {isSurplus ? (
+            <span>
+              Family-unit holding exceeds entitlement by <strong>{ha2(excess)} hectares</strong> (dry-crop equivalent). This excess is liable to be delimited as surplus land under section 5(3), read with sections 16–21; the holder selects, under section 16, which parcels to retain up to the entitlement.
+            </span>
+          ) : (
+            <span>
+              Holding is <strong>{ha2(Math.abs(excess))} hectares</strong> within entitlement. No land is presently liable to be declared surplus on this computation.
+            </span>
+          )}
+        </div>
+      </div>
 
-          <div style={styles.resultGrid}>
-            <div style={styles.resultCard}>
-              <div style={styles.resultCardLabel}>Total land held (actual)</div>
-              <div style={styles.resultCardVal}>{ha2(totalActualHeld)} ha</div>
+      {/* Section 23 */}
+      <div className="block">
+        <div className="check-row">
+          <input
+            type="checkbox"
+            id="showComp"
+            checked={showComp}
+            onChange={(e) => setShowComp(e.target.checked)}
+          />
+          <label htmlFor="showComp">Estimate compensation for the surplus — section 23</label>
+        </div>
+        {showComp && (
+          <div id="compPanel" style={{ marginTop: 14 }}>
+            <div className="footnote" id="compNoSurplus">
+              {!isSurplus && "No surplus land on the current inputs — compensation only arises once surplus is declared."}
             </div>
-            <div style={styles.resultCard}>
-              <div style={styles.resultCardLabel}>Dry-crop equivalent holding</div>
-              <div style={styles.resultCardVal}>{ha2(totalEquivalent)} ha</div>
+            <div className="comp-row">
+              <div>
+                <div className="hold-label">Assessment / ha (₹)</div>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="e.g. 12"
+                  id="assessment"
+                  className="num-input"
+                  value={assessmentInput}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "" || /^\d*\.?\d*$/.test(v)) setAssessmentInput(v);
+                  }}
+                />
+              </div>
+              <div>
+                <div className="hold-label">Land condition (provisos to s.23)</div>
+                <select
+                  id="condition"
+                  value={condition}
+                  onChange={(e) => setCondition(e.target.value)}
+                >
+                  <option value="normal">Normal — no special condition</option>
+                  <option value="uncultivated">Uncultivated for 3+ continuous years (25% price)</option>
+                  <option value="bhumidhari">Bhumidhari / Occupant Class II (−3× assessment)</option>
+                  <option value="impartible">Impartible &amp; non-transferable land (⅔ price)</option>
+                  <option value="govtLease">Held on lease from Government (10% price)</option>
+                </select>
+              </div>
             </div>
-            <div style={styles.resultCard}>
-              <div style={styles.resultCardLabel}>Ceiling area {useS6 ? "(as enlarged, s.6)" : ""}</div>
-              <div style={styles.resultCardVal}>{ha2(adjustedRefCeiling)} ha</div>
-            </div>
-          </div>
-
-          <div style={{ ...styles.seal, borderColor: isSurplus ? "#B23B3B" : "#2F5233", color: isSurplus ? "#B23B3B" : "#2F5233" }}>
-            <div style={styles.sealInner}>
-              {isSurplus ? "SURPLUS" : "WITHIN"}
-              <div style={styles.sealSub}>{isSurplus ? "LAND DECLARED" : "CEILING LIMIT"}</div>
-            </div>
-          </div>
-
-          <div style={styles.verdictText}>
-            {isSurplus ? (
-              <>Holding exceeds the ceiling area by <strong>{ha2(excess)} hectares</strong> (dry-crop equivalent). This excess is liable to be delimited as surplus land under section 5(3) read with sections 16–21; the holder selects, under section 16, which parcels to retain up to the ceiling area.</>
-            ) : (
-              <>Holding is <strong>{ha2(Math.abs(excess))} hectares</strong> within the ceiling area. No land is presently liable to be declared surplus on this computation.</>
+            {compCalc && compCalc.valid && (
+              <div id="compResult" style={{ marginTop: 16 }}>
+                <div className="result-grid">
+                  <div className="result-card">
+                    <div className="result-card-label">Price per hectare</div>
+                    <div className="result-card-val" id="compPrice">{money(compCalc.pricePerHa)}</div>
+                  </div>
+                  <div className="result-card">
+                    <div className="result-card-label">Surplus (dry-crop equiv.)</div>
+                    <div className="result-card-val" id="compExcess">{ha2(excess)} ha</div>
+                  </div>
+                  <div className="result-card">
+                    <div className="result-card-label">Estimated compensation</div>
+                    <div className="result-card-val" id="compTotal">{money(compCalc.total)}</div>
+                  </div>
+                </div>
+                <div className="footnote" id="compNote">
+                  {compCalc.note} Excludes clauses (c)–(f): value of trees/structures/wells, alienated-land revenue difference, and standing-crop cost.
+                </div>
+              </div>
             )}
           </div>
-        </div>
+        )}
+      </div>
 
-        <div style={styles.disclaimer}>
-          Simulation only, for illustrative computation under section 5(3) of the Act using First Schedule
-          figures as printed (text as on 6 June 2024). Actual determination requires a Collector's enquiry
-          under sections 14–21, family-unit aggregation under section 4, exemptions under section 47, and
-          transfer/partition adjustments under sections 8–11A.
-        </div>
+      {/* What happens next */}
+      <div className="block">
+        <label className="section-label">§ 7 &nbsp; What follows a surplus declaration</label>
+        <ul className="next-list">
+          <li><strong>S.15</strong> — a survey number split by the delimitation is wholly excluded/included if the cut piece would be a fragment.</li>
+          <li><strong>S.16</strong> — the holder (or, for a family unit, each spouse proportionately) selects which land to retain up to the entitlement.</li>
+          <li><strong>S.19</strong> — a landlord with a subsisting right of resumption may have surplus land restored to him first.</li>
+          <li><strong>S.21</strong> — the Collector declares and takes possession; the land vests in the State, free of encumbrances.</li>
+          <li><strong>S.21-A</strong> — compensation for use and occupation is payable for the period until possession is taken.</li>
+          <li><strong>S.27</strong> — distribution priority: resumption-displaced tenants and landlords first, then 50% reserved for Scheduled Castes/Tribes and notified backward classes, then ex-servicemen and landless persons.</li>
+        </ul>
+      </div>
+
+      <div className="disclaimer">
+        Simulation only, for illustrative computation under sections 4–7 and 23 of the Act, using First Schedule figures
+        as printed (text as on 6 June 2024). Actual determination requires a Collector's enquiry under sections 14–21,
+        transfer/partition adjustments under sections 8–11A, and the compensation award under sections 24–25;
+        clauses (c)–(f) of section 23 (trees, structures, alienated-land revenue difference, standing crop) are not
+        computed here.
+      </div>
+
+      <div className="developer-credit">
+        Developed by <strong>Shivahari Mundhe</strong><br />
+        <span>Former Deputy Controller of Legal Metrology, Chhatrapati Sambhajinagar (Aurangabad) District, Maharashtra</span>
       </div>
     </div>
   );
 }
-
-const styles = {
-  page: {
-    minHeight: "100vh",
-    background: "#EDE7D6",
-    padding: "32px 16px",
-    fontFamily: "'Source Serif 4', Georgia, serif",
-    color: "#241F1C",
-  },
-  sheet: {
-    maxWidth: 760,
-    margin: "0 auto",
-    background: "#F7F3E9",
-    border: "1px solid #d8cfb6",
-    boxShadow: "0 1px 3px rgba(36,31,28,0.08), 0 12px 32px rgba(36,31,28,0.06)",
-    padding: "36px 32px 28px",
-  },
-  masthead: { textAlign: "center", marginBottom: 28 },
-  mastRule: { height: 2, background: "#7A2A2A", margin: "10px 0" },
-  eyebrow: {
-    fontFamily: "'IBM Plex Mono', monospace",
-    fontSize: 11,
-    letterSpacing: "0.14em",
-    color: "#7A2A2A",
-    marginBottom: 6,
-  },
-  title: {
-    fontFamily: "'Playfair Display', serif",
-    fontWeight: 900,
-    fontSize: 34,
-    margin: "4px 0 8px",
-    letterSpacing: "-0.01em",
-    color: "#000",
-  },
-  subtitle: { fontSize: 14, lineHeight: 1.5 },
-  block: { marginTop: 26 },
-  label: {
-    display: "block",
-    fontFamily: "'IBM Plex Mono', monospace",
-    fontSize: 11.5,
-    letterSpacing: "0.06em",
-    color: "#7A2A2A",
-    marginBottom: 10,
-    textTransform: "uppercase",
-  },
-  select: {
-    width: "100%",
-    padding: "10px 12px",
-    fontFamily: "'Source Serif 4', serif",
-    fontSize: 15,
-    border: "1px solid #c9bd9c",
-    background: "#fff",
-    borderRadius: 2,
-    color: "#000",
-  },
-  scheduleGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(5, 1fr)",
-    gap: 8,
-    marginTop: 14,
-  },
-  scheduleCard: {
-    border: "1px solid #d8cfb6",
-    background: "#fffdf8",
-    padding: "10px 8px",
-    textAlign: "center",
-  },
-  scheduleClass: { fontFamily: "'Playfair Display', serif", fontWeight: 700, fontSize: 16, color: "#7A2A2A" },
-  scheduleVal: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, margin: "4px 0" },
-  scheduleLabel: { fontSize: 10.5, lineHeight: 1.3, opacity: 0.75 },
-  footnote: { fontSize: 12.5, opacity: 0.75, marginTop: 10, lineHeight: 1.5 },
-  checkRow: { display: "flex", alignItems: "center", gap: 8 },
-  holdGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(5, 1fr)",
-    gap: 10,
-  },
-  holdLabel: { fontFamily: "'Playfair Display', serif", fontWeight: 700, fontSize: 14, marginBottom: 6, color: "#7A2A2A" },
-  numInput: {
-    width: "100%",
-    padding: "9px 10px",
-    fontFamily: "'IBM Plex Mono', monospace",
-    fontSize: 14,
-    border: "1px solid #c9bd9c",
-    background: "#fff",
-    borderRadius: 2,
-    color: "#000",
-  },
-  resetBtn: {
-    marginTop: 14,
-    background: "none",
-    border: "1px solid #7A2A2A",
-    color: "#7A2A2A",
-    padding: "6px 14px",
-    fontFamily: "'IBM Plex Mono', monospace",
-    fontSize: 12,
-    letterSpacing: "0.04em",
-    cursor: "pointer",
-  },
-  table: { width: "100%", borderCollapse: "collapse", marginTop: 12 },
-  th: {
-    textAlign: "left",
-    fontFamily: "'IBM Plex Mono', monospace",
-    fontSize: 11,
-    letterSpacing: "0.05em",
-    color: "#7A2A2A",
-    borderBottom: "2px solid #7A2A2A",
-    padding: "6px 8px",
-    textTransform: "uppercase",
-  },
-  td: { padding: "8px", borderBottom: "1px solid #e2d9bf", fontSize: 13.5 },
-  resultBlock: {
-    marginTop: 30,
-    paddingTop: 26,
-    borderTop: "2px solid #7A2A2A",
-  },
-  gaugeWrap: { marginTop: 6 },
-  gaugeTrack: {
-    position: "relative",
-    height: 22,
-    background: "#e6dfc6",
-    border: "1px solid #c9bd9c",
-    overflow: "hidden",
-  },
-  gaugeFill: { height: "100%", transition: "width 0.4s ease" },
-  gaugeMarker: {
-    position: "absolute",
-    right: 0,
-    top: 0,
-    bottom: 0,
-    width: 2,
-    background: "#241F1C",
-  },
-  gaugeLabels: {
-    display: "flex",
-    justifyContent: "space-between",
-    fontFamily: "'IBM Plex Mono', monospace",
-    fontSize: 11,
-    marginTop: 6,
-    opacity: 0.75,
-  },
-  resultGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(3, 1fr)",
-    gap: 10,
-    marginTop: 20,
-  },
-  resultCard: { border: "1px solid #d8cfb6", background: "#fffdf8", padding: "12px 10px", textAlign: "center" },
-  resultCardLabel: { fontSize: 11, opacity: 0.7, marginBottom: 6, lineHeight: 1.3 },
-  resultCardVal: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 17, fontWeight: 600 },
-  seal: {
-    width: 118,
-    height: 118,
-    borderRadius: "50%",
-    border: "3px double currentColor",
-    margin: "28px auto 14px",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    transform: "rotate(-6deg)",
-  },
-  sealInner: {
-    textAlign: "center",
-    fontFamily: "'Playfair Display', serif",
-    fontWeight: 900,
-    fontSize: 18,
-    letterSpacing: "0.03em",
-  },
-  sealSub: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 8.5, fontWeight: 500, marginTop: 3, letterSpacing: "0.06em" },
-  verdictText: { fontSize: 14, lineHeight: 1.6, textAlign: "center", maxWidth: 560, margin: "0 auto" },
-  disclaimer: {
-    marginTop: 28,
-    paddingTop: 16,
-    borderTop: "1px solid #d8cfb6",
-    fontSize: 11,
-    lineHeight: 1.6,
-    opacity: 0.65,
-    fontFamily: "'IBM Plex Mono', monospace",
-  },
-};
